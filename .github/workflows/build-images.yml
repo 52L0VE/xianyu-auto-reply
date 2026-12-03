@@ -1,0 +1,86 @@
+# 放在 fork 仓库根目录：.github/workflows/build-images.yml
+# 作用：手动触发或打 v* tag 时，用 GitHub 的构建机把 4 个镜像构建并推到 GHCR
+# 不在你的 2C4G 服务器上编译，构建产物带 provenance 和 SBOM
+
+name: build-images
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "镜像标签（留空自动生成 日期-短哈希）"
+        required: false
+        default: ""
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: xianyu-backend-web
+            dockerfile: backend-web/Dockerfile
+          - image: xianyu-websocket
+            dockerfile: websocket/Dockerfile
+          - image: xianyu-scheduler
+            dockerfile: scheduler/Dockerfile
+          - image: xianyu-frontend
+            dockerfile: docker/frontend/Dockerfile
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Lowercase owner
+        id: owner
+        run: echo "name=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            TAG="${REF_NAME#v}"
+          else
+            TAG="$(date -u +%Y%m%d)-${SHA::7}"
+          fi
+          echo "value=$TAG" >> "$GITHUB_OUTPUT"
+          echo "building tag: $TAG"
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.REGISTRY }}/${{ steps.owner.outputs.name }}/${{ matrix.image }}:${{ steps.tag.outputs.value }}
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
